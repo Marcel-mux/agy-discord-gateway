@@ -172,7 +172,20 @@ def run_start(env_path: Path) -> int:
     """Start the Discord gateway bot."""
     from agy_gateway.curator import run_curator_check
 
-    config = load_config(env_path if env_path.exists() else None)
+    try:
+        config = load_config(env_path if env_path.exists() else None)
+    except ValueError as exc:
+        print(f"❌ Configuration error: {exc}", file=sys.stderr)
+        return 1
+
+    if shutil.which(config.agy_bin) is None and not Path(config.agy_bin).is_file():
+        print(
+            f"❌ Antigravity CLI ({config.agy_bin!r}) not found in PATH. "
+            "Install `agy` first or set AGY_BIN in .env.",
+            file=sys.stderr,
+        )
+        return 1
+
     try:
         run_curator_check(workspace_skills_dir=config.default_workdir / ".agents" / "skills")
     except OSError:

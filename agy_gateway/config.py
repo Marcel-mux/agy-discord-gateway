@@ -133,6 +133,15 @@ class GatewayConfig:
         return self_mentioned
 
 
+PLACEHOLDER_BOT_TOKENS = {
+    "your_discord_bot_token_here",
+    "your_token_here",
+    "changeme",
+    "placeholder",
+}
+PLACEHOLDER_USER_ID = 123456789012345678
+
+
 def load_config(env_path: Path | None = None) -> GatewayConfig:
     """Load and validate GatewayConfig from .env and process environment."""
     if env_path is not None:
@@ -141,12 +150,18 @@ def load_config(env_path: Path | None = None) -> GatewayConfig:
         load_dotenv(override=False)
 
     token = os.getenv("DISCORD_BOT_TOKEN", "").strip()
-    if not token:
-        raise ValueError("DISCORD_BOT_TOKEN is required. Run `python gateway.py setup` first.")
+    if not token or token.lower() in PLACEHOLDER_BOT_TOKENS:
+        raise ValueError(
+            "DISCORD_BOT_TOKEN is missing or still set to the example placeholder. "
+            "Run `python gateway.py setup` first."
+        )
 
     allowed_users = _parse_int_set(os.getenv("DISCORD_ALLOWED_USER_IDS", ""))
-    if not allowed_users:
-        raise ValueError("DISCORD_ALLOWED_USER_IDS must contain at least one Discord user ID.")
+    if not allowed_users or allowed_users == {PLACEHOLDER_USER_ID}:
+        raise ValueError(
+            "DISCORD_ALLOWED_USER_IDS must contain at least one real Discord user ID "
+            "(not the example placeholder). Run `python gateway.py setup` first."
+        )
 
     channel_ids = _parse_int_set(os.getenv("DISCORD_CHANNEL_IDS", ""))
     allow_dm = _parse_bool(os.getenv("DISCORD_ALLOW_DM"), default=True)

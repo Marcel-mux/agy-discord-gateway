@@ -938,3 +938,41 @@ def test_context_warning_threshold_and_footer() -> None:
     assert format_context_warning(130_000, model_id="claude-sonnet-5-5-medium") is None
     warn_claude = format_context_warning(145_000, model_id="claude-sonnet-5-5-medium")
     assert warn_claude is not None and "72.5% of 200K" in warn_claude
+
+
+def test_load_config_rejects_example_placeholders_and_run_start_exits_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from agy_gateway.cli import run_start
+
+    for key in ("DISCORD_BOT_TOKEN", "DISCORD_ALLOWED_USER_IDS"):
+        monkeypatch.delenv(key, raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "DISCORD_BOT_TOKEN=your_discord_bot_token_here\n"
+        "DISCORD_ALLOWED_USER_IDS=123456789012345678\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="placeholder"):
+        load_config(env_file)
+
+    assert run_start(env_file) == 1
+    assert "Configuration error:" in capsys.readouterr().err
+
+    env_file.write_text(
+        "DISCORD_BOT_TOKEN=real-looking-token\n"
+        "DISCORD_ALLOWED_USER_IDS=123456789012345678\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="placeholder"):
+        load_config(env_file)
+
+    env_file.write_text(
+        "DISCORD_BOT_TOKEN=real-looking-token\n"
+        "DISCORD_ALLOWED_USER_IDS=987654321098765432\n"
+        "AGY_BIN=definitely_missing_agy_binary_xyz\n",
+        encoding="utf-8",
+    )
+    assert run_start(env_file) == 1
+    assert "not found in PATH" in capsys.readouterr().err
