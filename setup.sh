@@ -4,7 +4,7 @@ set -euo pipefail
 echo "=== Antigravity Discord Gateway Setup ==="
 
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "Error: python3 not found. Please install Python 3.10+." >&2
+  echo "Error: python3 not found. Please install Python 3.11+." >&2
   exit 1
 fi
 

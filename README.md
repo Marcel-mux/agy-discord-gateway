@@ -33,7 +33,7 @@ Gateway Discord bergaya **Hermes Agent** untuk mengontrol **Google Antigravity C
 ## 2. Konfigurasi & Jalankan Gateway
 
 ### Prasyarat
-- Python 3.10+
+- Python 3.11+
 - [Google Antigravity CLI (`agy`)](https://antigravity.google) sudah terpasang dan login di mesin host
 
 ```bash
