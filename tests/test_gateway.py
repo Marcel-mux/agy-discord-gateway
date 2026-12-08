@@ -976,3 +976,111 @@ def test_load_config_rejects_example_placeholders_and_run_start_exits_cleanly(
     )
     assert run_start(env_file) == 1
     assert "not found in PATH" in capsys.readouterr().err
+
+
+def test_extract_media_attachments_filters_and_dedupes(tmp_path: Path) -> None:
+    from agy_gateway.formatting import extract_media_attachments
+
+    img = tmp_path / "logo.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    doc = tmp_path / "DESIGN.md"
+    doc.write_text("# Design\n", encoding="utf-8")
+    secret_env = tmp_path / ".env"
+    secret_env.write_text("DISCORD_BOT_TOKEN=secret\n", encoding="utf-8")
+    secret_key = tmp_path / "server.key"
+    secret_key.write_text("PRIVATE KEY", encoding="utf-8")
+
+    reply = (
+        "Ini filenya:\n"
+        f"MEDIA:{img}\n"
+        f"MEDIA: `{doc.name}`\n"
+        f"MEDIA:{img}\n"
+        "```bash\n"
+        f"MEDIA:{doc}\n"
+        "```\n"
+        f"MEDIA:{secret_env}\n"
+        f"MEDIA:{secret_key}\n"
+        "MEDIA:/nonexistent/missing.png\n"
+        "Selesai."
+    )
+    cleaned, paths, notes = extract_media_attachments(reply, workdir=tmp_path)
+    assert paths == [img.resolve(), doc.resolve()]
+    assert "Ini filenya:" in cleaned
+    assert "Selesai." in cleaned
+    # Code-fenced MEDIA line remains intact, bare MEDIA lines are stripped.
+    assert f"MEDIA:{doc}" in cleaned
+    assert f"MEDIA:{img}" not in cleaned
+    assert len(notes) == 3
+    assert any("diblokir" in n and ".env" in n for n in notes)
+    assert any("diblokir" in n and "server.key" in n for n in notes)
+    assert any("tidak ditemukan" in n for n in notes)
+
+
+def test_bot_execute_and_stream_attaches_media_and_handles_http_error(tmp_path: Path) -> None:
+    from contextlib import asynccontextmanager
+    import discord
+    from agy_gateway.runner import AgyRunResult
+
+    design_file = tmp_path / "DESIGN.md"
+    design_file.write_text("# Verified Design\n", encoding="utf-8")
+
+    cfg = GatewayConfig(
+        discord_bot_token="tok",
+        allowed_user_ids={111},
+        channel_ids={10},
+        default_workdir=tmp_path,
+        state_file=tmp_path / "state.json",
+        hermes_memory_mode="off",
+    )
+    bot = AntigravityBot(cfg)
+
+    class _FakeRunner:
+        def __init__(self, response: str) -> None:
+            self._response = response
+
+        async def run_prompt(self, _cid: int, _prompt: str, **kwargs: object) -> AgyRunResult:
+            return AgyRunResult(response=self._response, conversation_id="conv-media")
+
+    bot.runner = _FakeRunner(f"Ini file DESIGN.md:\nMEDIA:{design_file}")  # type: ignore[assignment]
+
+    edits: list[tuple[str | None, list[str]]] = []
+    sent: list[str] = []
+
+    class _FakePlaceholder:
+        def __init__(self, fail_attach: bool = False) -> None:
+            self._fail_attach = fail_attach
+
+        async def edit(self, *, content: str | None = None, attachments: list[object] | None = None) -> None:
+            if attachments and self._fail_attach:
+                resp = SimpleNamespace(status=413, reason="Payload Too Large")
+                raise discord.HTTPException(resp, "File too large")
+            names = [getattr(a, "filename", "") for a in (attachments or [])]
+            edits.append((content, names))
+
+    class _FakeChannel:
+        id = 10
+
+        @asynccontextmanager
+        async def typing(self):
+            yield
+
+        async def send(self, content: str | None = None, **kwargs: object) -> None:
+            if content:
+                sent.append(content)
+
+    def _make_msg(placeholder: _FakePlaceholder) -> object:
+        async def _reply(text: str, **kwargs: object) -> _FakePlaceholder:
+            return placeholder
+
+        return SimpleNamespace(channel=_FakeChannel(), reply=_reply)
+
+    asyncio.run(bot._execute_and_stream(_make_msg(_FakePlaceholder()), "kirim", tmp_path))  # type: ignore[arg-type]
+    assert edits == [("Ini file DESIGN.md:", ["DESIGN.md"])]
+    assert sent == []
+
+    # When Discord rejects upload (413), falls back gracefully to text + warning.
+    edits.clear()
+    asyncio.run(bot._execute_and_stream(_make_msg(_FakePlaceholder(fail_attach=True)), "kirim", tmp_path))  # type: ignore[arg-type]
+    assert len(edits) == 1
+    assert "Gagal attach file ke Discord (`413`)" in (edits[0][0] or "")
+    assert edits[0][1] == []

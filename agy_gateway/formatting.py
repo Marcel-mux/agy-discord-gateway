@@ -6,10 +6,16 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 DISCORD_MAX_LEN = 1950
+DISCORD_MAX_ATTACHMENTS = 10
 CHANNEL_MENTION_RE = re.compile(r"<#(\d+)>")
+MEDIA_DIRECTIVE_RE = re.compile(r"^\s*MEDIA:\s*(.+?)\s*$")
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_SENSITIVE_FILENAMES = frozenset({"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "shadow", "sudoers"})
+_SENSITIVE_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx", ".kdbx"})
 
 
 @dataclass
@@ -209,6 +215,85 @@ def strip_bot_mention(text: str, bot_user_id: int) -> str:
     """Remove explicit `<@id>` / `<@!id>` mentions of the bot without mangling indentation."""
     cleaned = re.sub(rf"<@!?{bot_user_id}>[ \t]*", "", text)
     return cleaned.strip()
+
+
+def _is_sensitive_path(path: Path) -> bool:
+    name = path.name.lower()
+    if name == ".env" or (name.startswith(".env.") and name != ".env.example"):
+        return True
+    if name in _SENSITIVE_FILENAMES or path.suffix.lower() in _SENSITIVE_SUFFIXES:
+        return True
+    return False
+
+
+def extract_media_attachments(
+    text: str,
+    workdir: Path | None = None,
+    *,
+    max_files: int = DISCORD_MAX_ATTACHMENTS,
+) -> tuple[str, list[Path], list[str]]:
+    """Extract standalone `MEDIA:<path>` lines outside code fences and strip them from text."""
+    if not text:
+        return "", [], []
+
+    kept_lines: list[str] = []
+    files: list[Path] = []
+    notes: list[str] = []
+    seen: set[Path] = set()
+    active_fence: str | None = None
+    removed_any = False
+
+    for line in text.splitlines():
+        fence_match = _FENCE_RE.match(line)
+        if fence_match:
+            marker = fence_match.group(1)
+            if active_fence is None:
+                active_fence = marker[0]
+            elif marker[0] == active_fence:
+                active_fence = None
+            kept_lines.append(line)
+            continue
+
+        media_match = MEDIA_DIRECTIVE_RE.match(line) if active_fence is None else None
+        if not media_match:
+            kept_lines.append(line)
+            continue
+
+        removed_any = True
+        raw_path = media_match.group(1).strip()
+        if len(raw_path) >= 2 and raw_path[0] == raw_path[-1] and raw_path[0] in ("'", '"', "`"):
+            raw_path = raw_path[1:-1].strip()
+        if not raw_path:
+            continue
+
+        candidate = Path(raw_path).expanduser()
+        if not candidate.is_absolute() and workdir is not None:
+            candidate = workdir / candidate
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            notes.append(f"path tidak valid: `{raw_path}`")
+            continue
+
+        if _is_sensitive_path(resolved):
+            notes.append(f"diblokir (file sensitif): `{resolved.name}`")
+            continue
+        if not resolved.is_file():
+            notes.append(f"file tidak ditemukan: `{raw_path}`")
+            continue
+        if resolved in seen:
+            continue
+        if len(files) >= max_files:
+            notes.append(f"dilewati (batas {max_files} lampiran): `{resolved.name}`")
+            continue
+
+        seen.add(resolved)
+        files.append(resolved)
+
+    cleaned = "\n".join(kept_lines)
+    if removed_any:
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, files, notes
 
 
 def format_channel_backfill_block(

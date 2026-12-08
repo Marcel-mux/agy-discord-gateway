@@ -19,6 +19,7 @@ from agy_gateway.config import (
 )
 from agy_gateway.formatting import (
     extract_channel_mentions,
+    extract_media_attachments,
     format_channel_backfill_block,
     format_context_usage,
     format_context_warning,
@@ -978,6 +979,7 @@ class AntigravityBot(discord.Client):
         if update_kwargs:
             self.state_store.update(channel_id, **update_kwargs)  # type: ignore[arg-type]
 
+        media_paths: list[Path] = []
         if result.cancelled:
             body = result.response or "*(task dihentikan oleh user)*"
             final_text = f"{body}\n\n🛑 *Dibatalkan.*"
@@ -985,20 +987,91 @@ class AntigravityBot(discord.Client):
             prefix = f"{result.response}\n\n" if result.response else ""
             final_text = f"{prefix}❌ **Error:** {result.error}"
         else:
-            final_text = result.response or "*(selesai tanpa output teks)*"
+            raw_response = result.response or ""
+            cleaned_text, media_paths, media_notes = extract_media_attachments(
+                raw_response, workdir=workdir
+            )
+            final_text = cleaned_text if (cleaned_text or media_paths or media_notes) else "*(selesai tanpa output teks)*"
+            if media_notes:
+                notes_block = "\n".join(f"> ⚠️ Attachment: {note}" for note in media_notes)
+                final_text = f"{final_text}\n\n{notes_block}" if final_text else notes_block
             warn = format_context_warning(
                 result.context_tokens,
                 model_id=ch_state.model or self.config.default_model,
                 threshold=self.config.context_warn_threshold,
             )
             if warn:
-                final_text = f"{final_text}\n\n{warn}"
+                final_text = f"{final_text}\n\n{warn}" if final_text else warn
 
-        chunks = split_message(final_text)
+        await self._deliver_final_response(placeholder, channel, final_text, media_paths)
+
+    async def _send_text_chunks(
+        self,
+        placeholder: discord.Message,
+        channel: discord.abc.Messageable,
+        text: str,
+        *,
+        edit_placeholder: bool = True,
+    ) -> None:
+        chunks = split_message(text)
+        start_idx = 0
+        if edit_placeholder:
+            try:
+                await placeholder.edit(content=chunks[0])
+                start_idx = 1
+            except discord.HTTPException:
+                pass
+        for chunk in chunks[start_idx:]:
+            await channel.send(chunk)
+
+    async def _deliver_final_response(
+        self,
+        placeholder: discord.Message,
+        channel: discord.abc.Messageable,
+        final_text: str,
+        media_paths: list[Path],
+    ) -> None:
+        """Edit the streaming placeholder with final text and optional Discord file attachments."""
+        if not media_paths:
+            await self._send_text_chunks(placeholder, channel, final_text)
+            return
+
+        chunks = split_message(final_text) if final_text.strip() else []
+        first_content = chunks[0] if chunks else ""
+        files = [discord.File(path) for path in media_paths]
         try:
-            await placeholder.edit(content=chunks[0])
-        except discord.HTTPException:
-            await channel.send(chunks[0])
+            try:
+                await placeholder.edit(content=first_content, attachments=files)
+            except discord.HTTPException as edit_err:
+                for f in files:
+                    f.close()
+                if edit_err.status == 404:
+                    retry_files = [discord.File(path) for path in media_paths]
+                    try:
+                        await channel.send(content=first_content or None, files=retry_files)
+                    except discord.HTTPException as send_err:
+                        err_note = f"> ⚠️ Gagal attach file ke Discord (`{send_err.status}`): {send_err.text or send_err}"
+                        await self._send_text_chunks(
+                            placeholder,
+                            channel,
+                            f"{final_text}\n\n{err_note}".strip(),
+                            edit_placeholder=False,
+                        )
+                        return
+                    finally:
+                        for f in retry_files:
+                            f.close()
+                else:
+                    err_note = f"> ⚠️ Gagal attach file ke Discord (`{edit_err.status}`): {edit_err.text or edit_err}"
+                    await self._send_text_chunks(
+                        placeholder,
+                        channel,
+                        f"{final_text}\n\n{err_note}".strip(),
+                    )
+                    return
+        finally:
+            for f in files:
+                f.close()
 
         for extra in chunks[1:]:
             await channel.send(extra)
